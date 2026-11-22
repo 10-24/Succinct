@@ -1,4 +1,4 @@
-use crate::{database::table::Entry, util::arc_path::RelPath};
+use crate::{database::table::Entry, util::rel_path::RelPath};
 
 pub mod pull_remote;
 mod find_deltas;

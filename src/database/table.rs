@@ -4,7 +4,8 @@ use crate::database::table_trait::TableDef;
 #[derive(Debug,  Clone, Copy, redb_derive::Value)]
 pub struct Entry {
     modified_at: i64,
-    is_deleted: bool
+    is_deleted: bool,
+    is_dir: bool,
 }
 
 impl Entry {

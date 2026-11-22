@@ -4,7 +4,7 @@ use tokio::io;
 use object_store::{self as obj, GetResult, ObjectStoreExt};
 use tokio_util::bytes::Bytes;
 use crate::{
-    context::Context, database::{db::Db, table::State, table_trait::Txn as _}, event_loop::{ignored_events::IgnoredEvents, pull_remote::{find_deltas::find_remote_deltas, write_deltas::write_deltas}}, remote_drive::{self, RemoteDriveError}
+    context::Context, database::{db::Db, table::{StagedDeltas, State}, table_trait::Txn as _}, event_loop::{ignored_events::IgnoredEvents, pull_remote::{Delta, find_deltas::find_remote_deltas, write_deltas::write_deltas}}, remote_drive::{self, RemoteDriveError}
 };
 
 
@@ -17,14 +17,21 @@ pub async fn pull_remote_deltas(ctx: &Context) -> IgnoredEvents {
 
     let local_txn = ctx.db.state.begin_write().unwrap();
     {
-        let local_state_table = local_txn.open::<State>().unwrap();
+        let local_state_tbl = local_txn.open::<State>().unwrap();
         let remote_deltas = {
             let remote_txn = remote_state.begin_read().unwrap();
-            let remote_state_table = remote_txn.open::<State>().unwrap();
-            find_remote_deltas(&remote_state_table,&local_state_table)
+            let remote_state_tbl = remote_txn.open::<State>().unwrap();
+            find_remote_deltas(&remote_state_tbl,&local_state_tbl)
+        };
+        let remote_deltas = {
+            let staged_deltas_tbl = local_txn.open::<StagedDeltas>().unwrap();
+            
         };
         
         let successful_deltas = write_deltas(ctx, remote_deltas).await;
+        for Delta { path, entry } in successful_deltas {
+            local_state_tbl.insert(path.as_str(), entry).unwrap();
+        }
         
     }
     local_txn.commit().unwrap();
@@ -58,4 +65,10 @@ fn handle_remote_state_error(err: obj::Error) -> Result<Option<Database>, SyncEr
         },
         err => Err(SyncError::Remote(err))
     }
+}
+
+fn extract<T>(vec: &mut Vec<T>, predicate: impl Fn(&T) -> bool) -> Vec<T> {
+    
+    let range = 0..vec.len();
+    range.re
 }

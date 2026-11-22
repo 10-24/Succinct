@@ -1,72 +1,84 @@
-use std::{error::Error, io, os::fd::{AsFd, AsRawFd, OwnedFd}, sync::Arc};
+use std::{error::Error, io, iter, os::fd::{AsFd, AsRawFd, OwnedFd}, sync::Arc, time::Duration};
 
 
 
 use anyhow::Context as _;
-use log::error;
+use futures::future::join_all;
+use log::{error, info, warn};
 use object_store::{GetResult, ObjectStoreExt as _, aws::AmazonS3, path::Path as ObjPath};
 
-use tokio::{join, task::{JoinError, JoinSet}};
-use crate::{context::Context, event_loop::{ignored_events::IgnoredEvents, pull_remote::{Delta, RemoteDeltas, temp_file::{self, TempFile}}}, notify::ephemeral_channel::EphemeralSender, util::arc_path::{ArcPath, RelPath}};
+use tokio::{fs, join, task::{JoinError, JoinSet}};
+use crate::{context::Context, event_loop::{ignored_events::IgnoredEvents, pull_remote::{Delta, RemoteDeltas, temp_file::{self, TempFile}}}, notify::{ephemeral_channel::EphemeralSender, event::IgnoredEvent, event_kind::IgnoredEventKind}, util::arc_path::{ArcPath, RelPath}};
 
 
 
 pub async fn write_deltas(ctx: &Context, remote_deltas: RemoteDeltas) -> RemoteDeltas {
+    let tasks = JoinSet::new();
     
-    let mut set = JoinSet::new();
     for delta in remote_deltas {
-        let obj_path = ObjPath::from(delta.path.to_string());
-        let ctx_clone = ctx.clone();
-        set.spawn(async move {
-            (delta, download_file(&ctx_clone, obj_path).await)
+        tasks.spawn(async move {
+            let res = match delta.entry.is_deleted() {
+                false => update(ctx, &delta).await,
+                true if *ctx.config.ignore_deletions() => Ok(()),
+                true => delete(ctx, &delta).await,
+            };
+            (delta, res)
         });
     }
-    
-    let mut successful_deltas = RemoteDeltas::default();
-    
-    while let Some(res) = set.join_next().await {
-        if let Some((delta, tmp_file)) = handle_task_result(res) {
-            tmp_file.save().unwrap();
-            successful_deltas.push(delta);
+    tasks.join_all().await.into_iter().filter_map(|(delta, res)| {
+        if let Err(err) = res {
+            log_failed_task(&delta, err);
+            return None;
         }
-    }
-
-    successful_deltas
+        Some(delta)
+    }).collect()
 }
 
-async fn write_delta(ctx: &Context, delta: Delta, tmp_file: TempFile) -> anyhow::Result<()> {
-    
-}
 
-async fn download_file(ctx: &Context, rel_path: RelPath) -> anyhow::Result<TempFile> {
+
+
+
+async fn update(ctx: &Context, rel_path: RelPath) -> anyhow::Result<()> {
     
     
-    let local_path = ctx.config.sync_dir.join(&);
+    let local_path = ctx.paths.sync_dir.join(&rel_path);
     let (get_result, tmp_file) = join!(
-        ctx.object_store.get(&remote_path),
-        TempFile::create(local_path)
+        ctx.object_store.get(rel_path.into()), // Todo: use into_anyhow
+        TempFile::create(local_path) // Todo: use into_anyhow
     );
-    let get_result = get_result.with_context(|| format!("failed to download `{remote_path}`"));
-    let tmp_file = tmp_file.with_context(|| format!("failed to create temp file for `{remote_path}`"));
+    let (get_result, tmp_file) = (get_result?, tmp_file?);
     
-    tmp_file?.write_chunks(get_result?.into_stream()).await
+    tmp_file.write_chunks(get_result.into_stream()).await?.save()?;
+    Ok(())
 }
 
 
 
 
 
-fn handle_task_result(res: Result<(Delta, anyhow::Result<TempFile>), JoinError>) -> Option<(Delta, TempFile)> {
-    let (delta, tmp_file) = res.unwrap();
-    let tmp_file = tmp_file.inspect_err(|e| error!("Skipping download reason={e}")).ok()?;
-    Some((delta, tmp_file))
+
+
+
+
+async fn delete(ctx: &Context, delta: &Delta) -> anyhow::Result<()> {
+    let local_path = ctx.paths.sync_dir.join(&delta.path);
+    match fs::metadata(&local_path).await {
+        Ok(metadata) if metadata.is_dir() => {
+            fs::remove_dir_all(local_path).await?;
+            Ok(())
+        }
+        Ok(_) => {
+            fs::remove_file(local_path).await?;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
-
-
-async fn delete_locally(ctx: &Context, paths: impl Iterator<Item = RelPath>) -> io::Result<()> {
-    
-    let abs_paths = paths.map(|p| ctx.paths.from_sync_dir(&p));
-    
-    todo!()
+fn log_failed_task(delta: &Delta, err: anyhow::Error) {
+    let delta_type = if delta.entry.is_deleted() { "delete" } else { "update" };
+    warn!("skipping local {} for `{}`, err: {}", delta_type, delta.path, err);
 }
